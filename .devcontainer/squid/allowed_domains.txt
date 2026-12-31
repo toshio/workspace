@@ -1,0 +1,39 @@
+# squid の追加許可リスト（squid.conf の acl extra_domains から読み込まれる）
+#
+# - 1 行に 1 ドメイン。先頭の "." はサブドメインも含む（.example.com → www.example.com も対象）
+# - "#" で始まる行はコメント
+# - ".example.com" と "www.example.com" のように範囲が重なる書き方はしない（squid が警告を出す）
+# - 編集後は squid を作り直す:
+#   docker compose -p claude_devcontainer -f .devcontainer/docker-compose.yml up -d --force-recreate squid
+
+# ---- 技術ドキュメント ----
+code.claude.com
+docs.claude.com
+docs.python.org
+.readthedocs.io
+developer.mozilla.org
+nodejs.org
+
+# ---- データソース ----
+.wikipedia.org
+.wikimedia.org
+arxiv.org
+export.arxiv.org
+.e-stat.go.jp
+.data.go.jp
+huggingface.co
+.hf.co
+
+# ---- VS Code 拡張機能（コンテナへのインストール・更新） ----
+# 拒否されると VS Code は zip の代わりにエラーページを受け取り、
+# 「End of central directory record signature not found」で失敗する
+marketplace.visualstudio.com
+# .gallerycdn.vsassets.io（CDN）と .gallery.vsassets.io（フォールバック）の両方を含む
+.vsassets.io
+.vscode-cdn.net
+# 拡張機能の最新版の情報と VSIX の取得先 (product.json の extensionUrlTemplate / resourceUrlTemplate)
+.vscode-unpkg.net
+.microsoft.com
+
+# ---- Google API
+.googleapis.com

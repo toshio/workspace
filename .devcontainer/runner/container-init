@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# app コンテナのメインプロセス (docker-compose.yml の command)。
+# 各プロジェクトの .container/ を読み込んでから supervisord を起動する。
+# supervisord が設定の誤りなどで終了しても、コンテナ自体は動かし続ける。
+
+workspace-sync --no-reload || echo "[container-init] workspace-sync に失敗しました" >&2
+
+supervisord -n -c /etc/supervisor/supervisord.conf &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit 0' TERM INT
+wait "$pid"
+
+echo "[container-init] supervisord が終了しました。設定を直してから次のコマンドで起動してください:" >&2
+echo "[container-init]   supervisord -c /etc/supervisor/supervisord.conf" >&2
+trap 'exit 0' TERM INT
+while :; do
+    sleep infinity &
+    wait $!
+done

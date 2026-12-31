@@ -1,0 +1,23 @@
+# __PROJECT__ を systemd のサービスとして動かす（WSL の Ubuntu 用）。
+# 配置の手順は README.md の「サービスとして動かす（systemd）」を参照。
+# @USER@、@DIR@、@NODE@ は配置するときに置き換える（README の sed のコマンドで置き換わる）。
+#   @USER@ : アプリを動かすユーザー
+#   @DIR@  : このリポジトリのディレクトリ
+#   @NODE@ : node の絶対パス（command -v node の結果）
+
+[Unit]
+Description=__PROJECT__
+After=network.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStart=@NODE@ src/main.ts
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

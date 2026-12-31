@@ -1,0 +1,11 @@
+{
+  "_comment": [
+    "ホスト (WSL) で動くこのアプリを、http://localhost:8000/ の一覧に「ホストのアプリ」として載せる設定。",
+    "title は一覧に表示する名前、url はアプリの URL (http://localhost:<ポート>/... に限る)。",
+    "config.json のポートや basePath を変えたら、ここの url も直して workspace-sync を実行する。",
+    "詳しくは /workspace/README.md「ホストで動くアプリ」"
+  ],
+  "links": [
+    { "title": "__PROJECT__", "url": "http://localhost:__PORT__/" }
+  ]
+}

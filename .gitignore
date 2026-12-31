@@ -1,0 +1,19 @@
+# /workspace 直下の各プロジェクトは別リポジトリとして管理するため、このリポジトリでは無視する。
+# この環境自体のファイルだけを追跡する (追加したら下に ! で追記する)
+/*
+!/.gitignore
+!/.devcontainer/
+!/README.md
+!/claude.code-workspace.example
+!/.template/
+
+# 秘密の環境変数 (CLAUDE_CODE_OAUTH_TOKEN など)。ひな形の claude.env.example だけを追跡する
+/.devcontainer/claude.env
+
+# web コンテナと共有する生成物 (ルート一覧と Basic 認証のユーザー)。フォルダを残すための .gitkeep だけを追跡する
+/.devcontainer/web/state/*
+!/.devcontainer/web/state/.gitkeep
+
+# Python のバイトコードのキャッシュ (py_compile や import で作られる)
+__pycache__/
+*.pyc

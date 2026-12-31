@@ -1,0 +1,20 @@
+# 秘密の値
+.env
+.env.*
+!.env.example
+
+# Claude Code の個人用設定
+CLAUDE.local.md
+.claude/settings.local.json
+
+# 実行時に生成されるもの
+logs/
+*.log
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Node.js
+node_modules/

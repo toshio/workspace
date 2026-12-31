@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""プロジェクトごとに、定期実行 (cron)・サービス・Web 公開をまとめて有効/無効にする。
+
+使い方:
+  workspace-ctl status [--json]            各プロジェクトの状態を表示する
+  workspace-ctl disable <project> ...      無効にする (cron・サービス・Web 公開をすべて止める)
+  workspace-ctl enable <project> ...       有効に戻す
+
+無効にしたプロジェクトは /workspace/.disabled-projects に記録される (Git の管理外)。
+コンテナを再起動しても無効のまま。切り替えると workspace-sync が実行され、すぐに反映される。
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+WORKSPACE = Path(os.environ.get("WORKSPACE_DIR", "/workspace"))
+DISABLED_FILE = Path(os.environ.get("WORKSPACE_DISABLED_FILE", str(WORKSPACE / ".disabled-projects")))
+ROUTES_FILTER = os.environ.get("ROUTES_FILTER", "/usr/local/share/web/routes.jq")
+LINKS_FILTER = os.environ.get("LINKS_FILTER", "/usr/local/share/web/links.jq")
+WORKSPACE_SYNC = os.environ.get("WORKSPACE_SYNC", "workspace-sync")
+
+PROGRAM_RE = re.compile(r"^\s*\[program:([^\]]+)\]", re.M)
+
+
+def project_names():
+    """/workspace 直下のプロジェクト (. で始まらないフォルダ) の名前。"""
+    return sorted(p.name for p in WORKSPACE.iterdir() if p.is_dir() and not p.name.startswith("."))
+
+
+def load_disabled():
+    names = set()
+    if DISABLED_FILE.exists():
+        for line in DISABLED_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                names.add(line)
+    return names
+
+
+def save_disabled(names):
+    fd, tmp = tempfile.mkstemp(dir=DISABLED_FILE.parent, prefix=".disabled-projects.")
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        out.write("# workspace-ctl disable で無効にしたプロジェクト (1 行 1 プロジェクト)\n")
+        out.write("# workspace-ctl enable <project> で有効に戻す\n")
+        for name in sorted(names):
+            out.write(name + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, DISABLED_FILE)
+
+
+def supervisor_states():
+    r = subprocess.run(["supervisorctl", "status"], capture_output=True, text=True)
+    states = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            states[parts[0]] = parts[1]
+    return states
+
+
+def routes_by_project(names):
+    """各プロジェクトの web.json を検査した結果 (routes.jq と同じルール)。無効のプロジェクトも含む。"""
+    entries, result = [], {}
+    for name in names:
+        f = WORKSPACE / name / ".container" / "web.json"
+        if not f.exists():
+            continue
+        try:
+            entries.append({"project": name, "config": json.loads(f.read_text(encoding="utf-8"))})
+        except (OSError, ValueError):
+            result.setdefault(name, []).append(
+                {"path": None, "port": None, "strip_prefix": False, "error": "web.json を JSON として読めません"})
+    if entries:
+        r = subprocess.run(["jq", "-c", "-f", ROUTES_FILTER], input=json.dumps(entries),
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            for item in json.loads(r.stdout or "[]"):
+                result.setdefault(item.pop("project"), []).append(item)
+    return result
+
+
+def links_by_project(names):
+    """各プロジェクトの web.json の links を検査した結果 (links.jq と同じルール)。"""
+    entries, result = [], {}
+    for name in names:
+        f = WORKSPACE / name / ".container" / "web.json"
+        try:
+            cfg = json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+        except (OSError, ValueError):
+            cfg = None
+        if not isinstance(cfg, dict) or "links" not in cfg:
+            continue
+        entries.append({"project": name, "config": {"links": cfg["links"]}})
+    if entries:
+        r = subprocess.run(["jq", "-c", "-f", LINKS_FILTER], input=json.dumps(entries),
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            for item in json.loads(r.stdout or "[]"):
+                result.setdefault(item.pop("project"), []).append(item)
+    return result
+
+
+def status():
+    names = project_names()
+    disabled = load_disabled()
+    states = supervisor_states()
+    routes = routes_by_project(names)
+    links = links_by_project(names)
+    projects = []
+    for name in names:
+        cdir = WORKSPACE / name / ".container"
+        if not cdir.is_dir() and name not in disabled:
+            continue
+        id_ = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+        programs = []
+        if (cdir / "crontab").is_file():
+            programs.append({"name": f"cron-{id_}", "kind": "cron", "state": states.get(f"cron-{id_}", "-")})
+        services = cdir / "services.conf"
+        if services.is_file():
+            try:
+                for prog in PROGRAM_RE.findall(services.read_text(encoding="utf-8")):
+                    programs.append({"name": prog, "kind": "service", "state": states.get(prog, "-")})
+            except OSError:
+                pass
+        projects.append({
+            "name": name,
+            "enabled": name not in disabled,
+            "programs": programs,
+            "routes": routes.get(name, []),
+            "links": links.get(name, []),
+        })
+    return {"projects": projects}
+
+
+def cmd_status(as_json):
+    data = status()
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    if not data["projects"]:
+        print(".container/ を持つプロジェクトはありません")
+    for p in data["projects"]:
+        print(f"{p['name']}  [{'有効' if p['enabled'] else '無効'}]")
+        for prog in p["programs"]:
+            print(f"  {prog['kind']:8} {prog['name']:30} {prog['state']}")
+        for r in p["routes"]:
+            if r["error"]:
+                print(f"  {'web':8} {str(r['path']):30} 未公開: {r['error']}")
+            else:
+                state = f"-> app:{r['port']}" if p["enabled"] else "(無効のため未公開)"
+                print(f"  {'web':8} {r['path'] + '/':30} {state}")
+        for l in p["links"]:
+            if l["error"]:
+                print(f"  {'link':8} {'':30} 一覧に載せない: {l['error']}")
+            else:
+                state = "(ホストのアプリ。一覧にリンクを表示)" if p["enabled"] else "(無効のため一覧に載せない)"
+                print(f"  {'link':8} {l['url']:30} {state}")
+    return 0
+
+
+def cmd_toggle(names, enabled):
+    known = set(project_names())
+    disabled = load_disabled()
+    for name in names:
+        if "/" in name or name.startswith(".") or (name not in known and name not in disabled):
+            print(f"プロジェクトが見つかりません: {name}", file=sys.stderr)
+            return 1
+    before = set(disabled)
+    if enabled:
+        disabled -= set(names)
+    else:
+        disabled |= set(names)
+    if disabled != before:
+        save_disabled(disabled)
+    r = subprocess.run([WORKSPACE_SYNC])
+    if r.returncode == 0:
+        print(f"{'有効' if enabled else '無効'}にしました: {', '.join(names)}")
+    return r.returncode
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="workspace-ctl", description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("status", help="各プロジェクトの状態を表示する")
+    p.add_argument("--json", action="store_true", help="JSON で出力する")
+    p = sub.add_parser("disable", help="プロジェクトを無効にする")
+    p.add_argument("projects", nargs="+")
+    p = sub.add_parser("enable", help="プロジェクトを有効に戻す")
+    p.add_argument("projects", nargs="+")
+    args = parser.parse_args()
+
+    if args.cmd == "status":
+        sys.exit(cmd_status(args.json))
+    sys.exit(cmd_toggle(args.projects, args.cmd == "enable"))
+
+
+if __name__ == "__main__":
+    main()

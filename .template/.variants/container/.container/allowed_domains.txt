@@ -1,0 +1,11 @@
+# __PROJECT__ で使う外部ドメインの許可リスト (squid)
+#
+# - 1 行に 1 ドメイン。先頭の "." はサブドメインも含む (.example.com → www.example.com も対象)
+# - "#" から行末まではコメント
+# - 書いただけでは反映されない。ホストで次のコマンドを実行して反映する:
+#     .devcontainer/squid/squid-apply
+# - 詳しくは /workspace/README.md「squid の設定」
+#
+# 例:
+#.example.com
+#api.example.org

@@ -1,0 +1,12 @@
+{
+  "_comment": [
+    "http://localhost:8000/<path>/ を app コンテナの <port> 番に転送する設定 (Basic 認証付き)。",
+    "routes に追加して workspace-sync を実行すると、数秒で公開される。",
+    "path: 公開するパス (省略時は /__PROJECT__)。英数字と . _ ~ - のみ。",
+    "port: services.conf で起動したサービスのポート。サービスは 0.0.0.0 で待ち受けること。",
+    "strip_prefix: true なら path を取り除いて転送する (/__PROJECT__/abc -> /abc)。省略時は false。",
+    "例: {\"path\": \"/__PROJECT__\", \"port\": 8100, \"strip_prefix\": true}",
+    "詳しくは /workspace/README.md「Web インタフェース」"
+  ],
+  "routes": []
+}

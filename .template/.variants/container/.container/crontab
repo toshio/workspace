@@ -1,0 +1,15 @@
+# __PROJECT__ の定期実行の設定 (workspace-cron)
+#
+# - 書式は普通の crontab: 分 時 日 月 曜日 コマンド
+# - 時刻は日本時間。作業ディレクトリはプロジェクト直下 (/workspace/__PROJECT__)
+# - 確認: workspace-cron -test .container/crontab
+# - 反映: workspace-sync
+# - 詳しくは /workspace/README.md「プロジェクトごとの定期実行とサービス」
+#
+# 例 (先頭の # を外すと有効になる):
+#
+# 30 分ごとにスクリプトを実行し、出力をログに残す
+#*/30 * * * * ./scripts/example-job.sh >> logs/example-job.log 2>&1
+#
+# 平日の 9:00 に Claude にレポートを作らせる
+#0 9 * * 1-5 claude -p "昨日のログを要約して reports/ に保存して" >> logs/daily-report.log 2>&1

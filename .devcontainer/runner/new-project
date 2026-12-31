@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# /workspace/.template から、新しいプロジェクトを作る。
+#
+# 使い方:
+#   new-project <プロジェクト名>                     コンテナで動くプロジェクト (cron・サービス・Web 公開)
+#   new-project --host [--port <番号>] <プロジェクト名>  ホスト (WSL) で動く Web アプリ (一覧にリンクを載せる)
+#
+#   - .template の共通のファイルに、種類ごとのファイル (.template/.variants/<container|host>/) を重ねてコピーする
+#   - ファイルの中身と名前の __PROJECT__ をプロジェクト名に、__PORT__ をポートに置き換える
+#   - --host でポートを省略すると、ほかのプロジェクトが使っていない番号 (2000, 3000, 4000, ...) を選ぶ
+#   - git init まで行う (コミットはしない)
+set -euo pipefail
+
+WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace}"
+TEMPLATE_DIR="$WORKSPACE_DIR/.template"
+# web コンテナが使うポートなど、ホストのアプリに割り当てないポート
+RESERVED_PORTS="8000"
+# ブラウザ (Chrome・Firefox など) が安全のために接続を拒否するポート (1024 以上のもの)
+UNSAFE_PORTS="1719 1720 1723 2049 3659 4045 4190 5060 5061 6000 6566 6665 6666 6667 6668 6669 6679 6697 10080"
+
+usage() {
+    sed -n '4,6p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 1
+}
+
+kind=container
+port=""
+name=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --host) kind=host ;;
+        --port) shift; port="${1:-}" ;;
+        -h|--help) usage ;;
+        -*) echo "不明なオプション: $1" >&2; usage ;;
+        *) [ -z "$name" ] || usage; name="$1" ;;
+    esac
+    shift
+done
+[ -n "$name" ] || usage
+
+# supervisor のプログラム名・systemd のユニット名・パスにそのまま使えるよう、使える文字を絞る
+if ! [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "プロジェクト名に使えるのは英数字と . _ - だけです (先頭は英数字): $name" >&2
+    exit 1
+fi
+if [ -n "$port" ] && [ "$kind" != host ]; then
+    echo "--port は --host と一緒に指定します" >&2
+    exit 1
+fi
+
+dest="$WORKSPACE_DIR/$name"
+if [ -e "$dest" ]; then
+    echo "すでに存在します: $dest" >&2
+    exit 1
+fi
+if [ ! -d "$TEMPLATE_DIR/.variants/$kind" ]; then
+    echo "テンプレートが見つかりません: $TEMPLATE_DIR/.variants/$kind" >&2
+    exit 1
+fi
+
+# ほかのプロジェクトが使っているポート (config.json の server.port、web.json の routes の port と links の url)
+used_ports() {
+    shopt -s nullglob
+    local f
+    for f in "$WORKSPACE_DIR"/*/config.json; do
+        jq -r '.server.port? // empty' "$f" 2>/dev/null || true
+    done
+    for f in "$WORKSPACE_DIR"/*/.container/web.json; do
+        jq -r '((.routes? // [])[]? | .port? // empty),
+               ((.links? // [])[]? | .url? // empty | strings | capture(":(?<p>[0-9]+)(/|$)").p? // empty)' "$f" 2>/dev/null || true
+    done
+    tr ' ' '\n' <<<"$RESERVED_PORTS"
+}
+
+if [ "$kind" = host ]; then
+    used="$(used_ports | sort -u)"
+    if [ -z "$port" ]; then
+        for p in $(seq 2000 1000 60000); do
+            if ! grep -qx "$p" <<<"$used" && ! grep -qw "$p" <<<"$UNSAFE_PORTS"; then port="$p"; break; fi
+        done
+    elif ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then
+        echo "--port は 1024〜65535 の数字にしてください: $port" >&2
+        exit 1
+    elif grep -qw "$port" <<<"$UNSAFE_PORTS"; then
+        echo "ポート $port はブラウザが接続を拒否するので使えません" >&2
+        exit 1
+    elif grep -qx "$port" <<<"$used"; then
+        echo "警告: ポート $port はほかのプロジェクトでも使われています" >&2
+    fi
+fi
+
+# 共通のファイル (.variants 以外) をコピーしてから、種類ごとのファイルを重ねる
+mkdir -p "$dest"
+(cd "$TEMPLATE_DIR" && tar --exclude=./.variants -cf - .) | tar -xf - -C "$dest"
+cp -rT "$TEMPLATE_DIR/.variants/$kind" "$dest"
+
+# ファイル名と中身の置き換え
+while IFS= read -r -d '' f; do
+    mv "$f" "${f//__PROJECT__/$name}"
+done < <(find "$dest" -depth -name '*__PROJECT__*' -print0)
+grep -rlZ -e '__PROJECT__' -e '__PORT__' "$dest" | xargs -0 -r sed -i -e "s/__PROJECT__/$name/g" -e "s/__PORT__/${port:-0}/g"
+
+if [ "$kind" = container ]; then
+    chmod +x "$dest"/scripts/*.sh 2>/dev/null || true
+    mkdir -p "$dest/logs"
+else
+    # 一覧にすぐ載るよう、設定のひな形から config.json を作っておく (config.json は Git の管理外)
+    cp "$dest/config.example.json" "$dest/config.json"
+fi
+git -C "$dest" init -q -b main
+
+if [ "$kind" = container ]; then
+    cat <<EOF
+プロジェクトを作成しました (コンテナで動くプロジェクト): $dest
+
+次にやること:
+  1. cd $dest && claude      # プロジェクトのフォルダで Claude Code を起動する
+  2. CLAUDE.md と README.md に、プロジェクトの説明を書く
+  3. 定期実行やサービスが必要なら .container/ を編集して workspace-sync を実行する
+EOF
+else
+    cat <<EOF
+プロジェクトを作成しました (ホストで動く Web アプリ、ポート $port): $dest
+
+次にやること:
+  1. cd $dest && claude      # プロジェクトのフォルダで Claude Code を起動する
+  2. CLAUDE.md と README.md に、プロジェクトの説明を書く
+  3. workspace-sync          # http://localhost:8000/ の一覧に「ホストのアプリ」として載せる
+  4. ホストで npm start するか、README.md の手順で systemd に登録する
+EOF
+fi

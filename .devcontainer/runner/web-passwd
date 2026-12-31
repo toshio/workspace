@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""web コンテナ (http://localhost:8000/) の Basic 認証のユーザーを管理する。
+
+使い方:
+  web-passwd <ユーザー名>            ユーザーを追加する / パスワードを変更する (パスワードは入力を求める)
+  web-passwd --delete <ユーザー名>   ユーザーを削除する
+  web-passwd --list                  ユーザーの一覧を表示する
+
+ユーザーは /workspace/.devcontainer/web/state/users に bcrypt のハッシュで保存される (Git の管理外)。
+web コンテナは数秒で変更を読み込むので、再起動は要らない。
+"""
+import argparse
+import getpass
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+import bcrypt
+
+USERS_FILE = Path(os.environ.get("WEB_USERS_FILE", "/workspace/.devcontainer/web/state/users"))
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MIN_LENGTH = 8
+
+
+def load():
+    users = {}
+    if USERS_FILE.exists():
+        for line in USERS_FILE.read_text(encoding="utf-8").splitlines():
+            parts = line.split(" ", 1)
+            if len(parts) == 2 and NAME_RE.match(parts[0]):
+                users[parts[0]] = parts[1]
+    return users
+
+
+def save(users):
+    USERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=USERS_FILE.parent, prefix=".users.")
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        for name in sorted(users):
+            out.write(f"{name} {users[name]}\n")
+    os.chmod(tmp, 0o644)  # web コンテナ (root) が読めればよいが、ハッシュなので 644 にしておく
+    os.replace(tmp, USERS_FILE)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="web-passwd", description="web コンテナの Basic 認証のユーザーを管理する")
+    parser.add_argument("user", nargs="?", help="ユーザー名 (英数字と . _ -)")
+    parser.add_argument("--delete", action="store_true", help="ユーザーを削除する")
+    parser.add_argument("--list", action="store_true", help="ユーザーの一覧を表示する")
+    args = parser.parse_args()
+
+    users = load()
+
+    if args.list:
+        if not users:
+            print("ユーザーはいません (web-passwd <ユーザー名> で追加できます)")
+        for name in sorted(users):
+            print(name)
+        return
+
+    if not args.user:
+        parser.print_help()
+        sys.exit(1)
+    if not NAME_RE.match(args.user):
+        sys.exit("ユーザー名に使えるのは英数字と . _ - だけです (64 文字まで)")
+
+    if args.delete:
+        if users.pop(args.user, None) is None:
+            sys.exit(f"ユーザーがいません: {args.user}")
+        save(users)
+        print(f"削除しました: {args.user}")
+        if not users:
+            print("ユーザーがいなくなったため、http://localhost:8000/ はすべて 503 になります")
+        return
+
+    password = getpass.getpass("パスワード: ")
+    if len(password) < MIN_LENGTH:
+        sys.exit(f"パスワードは {MIN_LENGTH} 文字以上にしてください")
+    if getpass.getpass("もう一度: ") != password:
+        sys.exit("パスワードが一致しません")
+
+    existed = args.user in users
+    users[args.user] = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("ascii")
+    save(users)
+    print(f"{'変更' if existed else '追加'}しました: {args.user} (数秒で web コンテナに反映されます)")
+
+
+if __name__ == "__main__":
+    main()

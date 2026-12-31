@@ -1,0 +1,78 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      - ..:/workspace:cached
+      - claude-code-config:/home/node/.claude
+    # supervisord や cron から動くプロセスにも渡るよう、環境変数はここで設定する
+    environment:
+      HTTP_PROXY: http://squid:3128
+      HTTPS_PROXY: http://squid:3128
+      http_proxy: http://squid:3128
+      https_proxy: http://squid:3128
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
+      # Node.js の fetch / http(s) にも上のプロキシ設定を使わせる (--use-env-proxy と同じ)
+      NODE_USE_ENV_PROXY: "1"
+      CLAUDE_CONFIG_DIR: /home/node/.claude
+    # 秘密の値 (CLAUDE_CODE_OAUTH_TOKEN など) はここに書かず claude.env に書く。
+    # claude.env は Git の管理外で、ファイルがなければ読み込まない (README「認証」参照)
+    env_file:
+      - path: ./claude.env
+        required: false
+    networks:
+      - proxy_net
+    # PID 1 に tini を置き、シグナルの転送と終了したプロセスの回収を任せる
+    init: true
+    # 各プロジェクトの .container/ を読み込んで supervisord を起動する
+    command: ["/usr/local/bin/container-init"]
+    depends_on:
+      - squid
+
+  squid:
+    # ubuntu/squid:latest をもとにしたイメージ。セキュリティ修正が入るよう、あえて固定しない。
+    # 更新は自動で入らないので定期的に build --pull する (README「squid イメージの更新」参照)
+    build:
+      context: ./squid
+      dockerfile: Dockerfile
+    volumes:
+      - ./squid/squid.conf:/etc/squid/squid.conf:ro
+      - ./squid/allowed_domains.txt:/etc/squid/allowed_domains.txt:ro
+      # squid-apply (ホストで実行) が書き込む、各プロジェクトの追加の許可リスト。app からは書き込めない
+      - squid-active:/etc/squid/active
+    networks:
+      - proxy_net
+      - egress_net
+    mem_limit: 256m
+    restart: unless-stopped
+
+  # Web インタフェース: http://localhost:8000/ を各プロジェクトのサービス (app:<port>) に振り分ける
+  # (README「Web インタフェース」参照)
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    init: true
+    ports:
+      # この PC からだけ接続できるよう 127.0.0.1 に限定する
+      - "127.0.0.1:8000:8000"
+    volumes:
+      # workspace-sync が書くルート一覧と、web-passwd が書くユーザー (読み取り専用)
+      - ./web/state:/srv/state:ro
+    networks:
+      - proxy_net
+      - ingress_net
+    restart: unless-stopped
+
+networks:
+  proxy_net:
+    internal: true
+  egress_net:
+  # web コンテナのポートをホストに公開するためのネットワーク (app はつながない)
+  ingress_net:
+
+volumes:
+  claude-code-config:
+  squid-active:

@@ -1,0 +1,12 @@
+{
+  // このプロジェクトで使う VS Code 拡張機能のおすすめ。
+  // VS Code でこのプロジェクトのフォルダを開くと、未インストールのものがおすすめとして表示される。
+  // 全プロジェクト共通の拡張機能は /workspace/.devcontainer/devcontainer.json に書く。
+  //
+  // 例（使うものだけ "recommendations" に入れる）:
+  //   "ms-python.python"         Python（補完・型チェック・デバッグ。Pylance を含む）
+  //   "dbaeumer.vscode-eslint"   ESLint を使うプロジェクト
+  //   "esbenp.prettier-vscode"   Prettier を使うプロジェクト
+  // TypeScript / JavaScript の補完やエラー表示は VS Code に最初から入っているので不要。
+  "recommendations": []
+}

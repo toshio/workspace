@@ -1,0 +1,13 @@
+# Claude Code の個人用設定
+CLAUDE.local.md
+.claude/settings.local.json
+
+# 設定 (PC ごとに違う。パスワードのハッシュなどを書くこともある)。ひな形の config.example.json だけを管理する
+config.json
+
+# Node.js
+node_modules/
+
+# 実行時に生成されるもの
+logs/
+*.log

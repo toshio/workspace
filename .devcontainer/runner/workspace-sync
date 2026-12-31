@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# /workspace/*/.container/ を集めて supervisord の設定を作り直し、起動中なら反映する。
+#
+#   <project>/.container/crontab       -> workspace-cron のプログラム cron-<project> として登録
+#   <project>/.container/services.conf -> %(here)s を実際のパスに置き換えて svc-<project>.conf として登録
+#   <project>/.container/web.json      -> web コンテナ (http://localhost:8000/) の公開ルート (routes) と、
+#                                         一覧ページに載せるホストのアプリへのリンク (links) として登録
+#   . で始まるフォルダ (.template など) と、workspace-ctl disable で無効にしたプロジェクトは対象外
+#
+# 使い方: workspace-sync            設定を作り直して反映する
+#         workspace-sync --no-reload 設定を作り直すだけ (container-init が起動前に使う)
+set -euo pipefail
+
+WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace}"
+STATE_DIR="${WORKSPACE_STATE_DIR:-$HOME/.local/state/workspace}"
+CONF_DIR="$STATE_DIR/conf.d"
+LOG_DIR="$STATE_DIR/logs"
+WORKSPACE_CRON="${WORKSPACE_CRON:-/usr/local/bin/workspace-cron}"
+# web コンテナと共有するフォルダ (web コンテナからは読み取り専用) と、web.json の検査ルール
+WEB_STATE_DIR="${WEB_STATE_DIR:-$WORKSPACE_DIR/.devcontainer/web/state}"
+ROUTES_FILTER="${ROUTES_FILTER:-/usr/local/share/web/routes.jq}"
+LINKS_FILTER="${LINKS_FILTER:-/usr/local/share/web/links.jq}"
+web_entries=()
+# workspace-ctl disable で無効にしたプロジェクトの一覧 (1 行 1 プロジェクト。Git の管理外)
+DISABLED_FILE="${WORKSPACE_DISABLED_FILE:-$WORKSPACE_DIR/.disabled-projects}"
+declare -A disabled=()
+if [ -f "$DISABLED_FILE" ]; then
+    while IFS= read -r line; do
+        line="${line%%#*}"; line="${line//[[:space:]]/}"
+        [ -n "$line" ] && disabled["$line"]=1
+    done < "$DISABLED_FILE"
+fi
+
+reload=1
+[ "${1:-}" = "--no-reload" ] && reload=0
+
+log() { echo "[workspace-sync] $*"; }
+
+mkdir -p "$STATE_DIR" "$LOG_DIR"
+tmp_dir="$(mktemp -d "$STATE_DIR/conf.d.new.XXXXXX")"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+shopt -s nullglob
+for project_dir in "$WORKSPACE_DIR"/*/; do
+    project_dir="${project_dir%/}"
+    name="$(basename "$project_dir")"
+    # supervisor のプログラム名に使えない文字は _ に置き換える
+    id="$(printf '%s' "$name" | tr -c 'A-Za-z0-9_.-' '_')"
+    # supervisor の設定値では % が特別な意味を持つので %% にする
+    esc_dir="${project_dir//%/%%}"
+
+    if [ -n "${disabled[$name]:-}" ]; then
+        [ -d "$project_dir/.container" ] && log "無効     : $name (有効に戻す: workspace-ctl enable $name)"
+        continue
+    fi
+
+    crontab="$project_dir/.container/crontab"
+    if [ -f "$crontab" ]; then
+        if "$WORKSPACE_CRON" -test "$crontab" >/dev/null 2>&1; then
+            # crontab を書き換えたときは workspace-cron が自分で読み直すので、ここでは再起動しない
+            cat > "$tmp_dir/cron-$id.conf" <<EOF
+; workspace-sync が自動生成 (手で編集しない)
+[program:cron-$id]
+command=$WORKSPACE_CRON "$esc_dir/.container/crontab"
+directory=$esc_dir
+environment=WORKSPACE_PROJECT="$id"
+autostart=true
+autorestart=true
+stopasgroup=true
+killasgroup=true
+redirect_stderr=true
+stdout_logfile=$LOG_DIR/cron-$id.log
+stdout_logfile_maxbytes=10MB
+stdout_logfile_backups=3
+EOF
+            log "cron     : $name"
+        else
+            log "スキップ : $crontab の書式に誤りがあります (確認: workspace-cron -test $crontab)" >&2
+        fi
+    fi
+
+    services="$project_dir/.container/services.conf"
+    if [ -f "$services" ]; then
+        # %(here)s (このファイルのあるフォルダ) を実際のパスに置き換えて登録する
+        here_sed="$(printf '%s' "$esc_dir/.container" | sed 's/[\\&|]/\\&/g')"
+        {
+            echo "; workspace-sync が $services から自動生成 (手で編集しない)"
+            sed "s|%(here)s|$here_sed|g" "$services"
+        } > "$tmp_dir/svc-$id.conf"
+        log "services : $name"
+    fi
+
+    web_json="$project_dir/.container/web.json"
+    if [ -f "$web_json" ]; then
+        if jq -e . "$web_json" >/dev/null 2>&1; then
+            web_entries+=("$(jq -c --arg p "$name" '{project: $p, config: .}' "$web_json")")
+        else
+            log "スキップ : $web_json は JSON として読めません" >&2
+        fi
+    fi
+done
+
+rm -rf "$CONF_DIR"
+mv "$tmp_dir" "$CONF_DIR"
+trap - EXIT
+
+# web コンテナ用のルート一覧を書き出す。web コンテナが数秒で読み込み、もう一度検査してから公開する
+if [ -d "$WEB_STATE_DIR" ] && [ -f "$ROUTES_FILTER" ]; then
+    routes_tmp="$(mktemp "$WEB_STATE_DIR/.routes.XXXXXX")"
+    if [ "${#web_entries[@]}" -gt 0 ]; then
+        printf '%s\n' "${web_entries[@]}" | jq -s '.' > "$routes_tmp"
+    else
+        echo '[]' > "$routes_tmp"
+    fi
+    chmod 644 "$routes_tmp"
+    mv "$routes_tmp" "$WEB_STATE_DIR/routes.json"
+    jq -r -f "$ROUTES_FILTER" "$WEB_STATE_DIR/routes.json" | jq -r '.[] |
+        if .error == null then "web      : \(.path)/ -> app:\(.port) (\(.project))"
+        else "スキップ : web \(.project) \(.path // "" | tostring | gsub("[\\n\\t]"; " ")): \(.error)" end' | while IFS= read -r line; do log "$line"; done
+    if [ -f "$LINKS_FILTER" ]; then
+        jq -r -f "$LINKS_FILTER" "$WEB_STATE_DIR/routes.json" | jq -r '.[] |
+            if .error == null then "link     : \(.url) (\(.project))"
+            else "スキップ : link \(.project): \(.error)" end' | while IFS= read -r line; do log "$line"; done
+    fi
+fi
+
+if [ "$reload" -eq 1 ]; then
+    if supervisorctl pid >/dev/null 2>&1; then
+        supervisorctl update
+        supervisorctl status || true
+    else
+        log "supervisord が起動していないため反映をスキップしました (起動: supervisord -c /etc/supervisor/supervisord.conf)" >&2
+    fi
+fi

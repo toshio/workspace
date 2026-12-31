@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""ホストのスリープなどで時刻がずれにくい、コンテナ向けの cron。
+
+使い方:
+  workspace-cron <crontab>          crontab のジョブを実行し続ける (supervisord が起動する)
+  workspace-cron -test <crontab>    crontab の書式を確認する
+
+supercronic などは「次の実行時刻まで待つ時間」を数えて待つが、その時間を数える時計は
+VM (WSL2 / Docker Desktop) が一時停止している間は進まない。そのため、ホストがスリープすると
+止まっていた時間の分だけ実行が遅れる。
+workspace-cron は 1 秒ごとに実際の時刻 (壁時計) を見て判断するので、再開した直後に正しく動く。
+
+- 書式: 普通の crontab (分 時 日 月 曜日 コマンド)、秒と年を含む 7 項目
+  (秒 分 時 日 月 曜日 年)、@hourly / @daily / @midnight / @weekly / @monthly / @yearly / @annually
+- 環境変数: NAME=value の行は、それ以降のジョブに渡す
+- 止まっている間に予定時刻を過ぎた場合: 予定から WORKSPACE_CRON_CATCHUP_MINUTES 分
+  (既定 60) 以内なら、再開した直後に 1 回だけ実行する。それより古いものは実行しない
+- 前回の実行が終わっていないジョブは、その回をスキップする
+- crontab が変更されると自動で読み直す
+- ジョブは /bin/sh -c で、このプロセスの作業ディレクトリで実行する。出力はそのまま流す
+"""
+import datetime
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+TICK = 1.0  # 時刻を確認する間隔 (秒)
+CATCHUP = int(os.environ.get("WORKSPACE_CRON_CATCHUP_MINUTES", "60")) * 60
+ON_TIME = 5  # 予定から何秒以内なら「遅れ」とみなさないか
+
+MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+DAYS = {d: i for i, d in enumerate(["sun", "mon", "tue", "wed", "thu", "fri", "sat"])}
+MACROS = {
+    "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *",
+    "@weekly": "0 0 * * 0", "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@hourly": "0 * * * *",
+}
+ENV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+
+
+def log(msg):
+    now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    print(f"{now} {msg}", flush=True)
+
+
+# ---------------------------------------------------------------- 書式の解析
+
+def parse_field(expr, lo, hi, names=None):
+    values = set()
+    for part in expr.lower().split(","):
+        step = 1
+        if "/" in part:
+            part, s = part.split("/", 1)
+            if not s.isdigit() or int(s) == 0:
+                raise ValueError(f"間隔の指定が正しくありません: /{s}")
+            step = int(s)
+
+        def num(tok):
+            if names and tok in names:
+                return names[tok]
+            if not tok.isdigit():
+                raise ValueError(f"値が正しくありません: {tok}")
+            return int(tok)
+
+        if part == "*":
+            start, end = lo, hi
+        elif "-" in part:
+            a, b = part.split("-", 1)
+            start, end = num(a), num(b)
+        else:
+            start = num(part)
+            end = hi if step > 1 else start
+        if not (lo <= start <= hi and lo <= end <= hi) or start > end:
+            raise ValueError(f"範囲外です ({lo}〜{hi}): {expr}")
+        values.update(range(start, end + 1, step))
+    return values
+
+
+class Job:
+    def __init__(self, index, schedule, command, env):
+        self.index = index
+        self.schedule = schedule
+        self.command = command
+        self.env = env
+        self.proc = None
+        self.last_slot = 0  # 最後に実行した (またはスキップした) 予定時刻
+        fields = schedule.split()
+        if len(fields) == 5:
+            sec, (mi, ho, dom, mon, dow), year = "0", fields, "*"
+        elif len(fields) == 7:
+            sec, mi, ho, dom, mon, dow, year = fields
+        else:
+            raise ValueError("項目の数は 5 (分 時 日 月 曜日) か 7 (秒 分 時 日 月 曜日 年) にしてください")
+        self.seconds_field = len(fields) == 7
+        self.sec = parse_field(sec, 0, 59)
+        self.min = parse_field(mi, 0, 59)
+        self.hour = parse_field(ho, 0, 23)
+        self.dom = parse_field(dom, 1, 31)
+        self.mon = parse_field(mon, 1, 12, MONTHS)
+        self.dow = {d % 7 for d in parse_field(dow, 0, 7, DAYS)}
+        self.year = None if year == "*" else parse_field(year, 1970, 2199)
+        self.dom_star = dom == "*"
+        self.dow_star = dow == "*"
+
+    def matches(self, t):
+        d = datetime.datetime.fromtimestamp(t)
+        if d.second not in self.sec or d.minute not in self.min or d.hour not in self.hour:
+            return False
+        if d.month not in self.mon or (self.year is not None and d.year not in self.year):
+            return False
+        dom_ok = d.day in self.dom
+        dow_ok = (d.weekday() + 1) % 7 in self.dow
+        if self.dom_star or self.dow_star:
+            return dom_ok and dow_ok
+        return dom_ok or dow_ok  # 日と曜日の両方を指定したときは、どちらかに一致すれば実行 (cron と同じ)
+
+    def missed_slot(self, after, now):
+        """after より後で、遅れて実行する範囲より古い予定時刻 (実行しなかったもの)。最大 1 日前まで探す。"""
+        step = 1 if self.seconds_field else 60
+        t = now - CATCHUP - step
+        t -= t % step
+        limit = max(after, now - 86400)
+        while t > limit:
+            if self.matches(t):
+                return t
+            t -= step
+        return None
+
+    def latest_slot(self, after, now):
+        """after より後、now 以前で、最も新しい予定時刻。なければ None。"""
+        step = 1 if self.seconds_field else 60
+        t = now - (now % step)
+        limit = max(after, now - CATCHUP - step)
+        while t > limit:
+            if self.matches(t):
+                return t
+            t -= step
+        return None
+
+
+def parse_crontab(path):
+    jobs, errors, env = [], [], {}
+    with open(path, encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = ENV_RE.match(line)
+            if m and not line.startswith("@"):
+                value = m.group(2).strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                    value = value[1:-1]
+                env[m.group(1)] = value
+                continue
+            try:
+                if line.startswith("@"):
+                    macro, _, command = line.partition(" ")
+                    if macro not in MACROS:
+                        raise ValueError(f"使えない指定です: {macro}")
+                    schedule = MACROS[macro]
+                else:
+                    parts = line.split()
+                    # 先頭 7 項目が「秒 分 時 日 月 曜日 年」として読めれば 7 項目の書式、そうでなければ 5 項目
+                    n = 7 if len(parts) > 7 and _valid_schedule(parts[:7]) else 5
+                    schedule, command = " ".join(parts[:n]), " ".join(parts[n:])
+                command = command.strip()
+                if not command:
+                    raise ValueError("コマンドがありません")
+                jobs.append(Job(len(jobs), schedule, command, dict(env)))
+            except ValueError as e:
+                errors.append(f"{path}:{lineno}: {e}: {line}")
+    return jobs, errors
+
+
+def _valid_schedule(fields):
+    try:
+        Job(0, " ".join(fields), "x", {})
+        return True
+    except ValueError:
+        return False
+
+
+# ---------------------------------------------------------------- 実行
+
+def short(cmd):
+    return cmd if len(cmd) <= 80 else cmd[:77] + "..."
+
+
+def start(job, slot, now):
+    if job.proc is not None and job.proc.poll() is None:
+        log(f"スキップ #{job.index} 前回の実行が終わっていません: {short(job.command)}")
+        return
+    late = now - slot
+    if late > ON_TIME:
+        planned = datetime.datetime.fromtimestamp(slot).strftime("%Y-%m-%d %H:%M:%S")
+        log(f"遅れて実行 #{job.index} (予定 {planned}、{late // 60}分{late % 60}秒遅れ): {short(job.command)}")
+    else:
+        log(f"開始 #{job.index} [{job.schedule}] {short(job.command)}")
+    env = dict(os.environ)
+    env.update(job.env)
+    job.proc = subprocess.Popen(["/bin/sh", "-c", job.command], env=env)
+    job.started = time.monotonic()
+
+
+def reap(jobs):
+    for job in jobs:
+        if job.proc is not None and job.proc.poll() is not None:
+            rc = job.proc.returncode
+            took = int(time.monotonic() - job.started)
+            if rc == 0:
+                log(f"成功 #{job.index} ({took}秒): {short(job.command)}")
+            else:
+                log(f"失敗 #{job.index} (終了コード {rc}、{took}秒): {short(job.command)}")
+            job.proc = None
+
+
+def run(path):
+    jobs, errors = parse_crontab(path)
+    for e in errors:
+        log(f"エラー {e}")
+    mtime = os.stat(path).st_mtime_ns
+    log(f"読み込みました: {path} (ジョブ {len(jobs)} 件、遅れて実行する範囲 {CATCHUP // 60} 分)")
+
+    stopping = False
+
+    def on_term(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    last = int(time.time())  # これまでに確認した最も新しい時刻
+    prev = last              # 前回確認した時刻 (時刻の飛びを検知するため)
+    for job in jobs:
+        job.last_slot = last
+    finishing = []  # 読み直す前に始めて、まだ終わっていないジョブ
+    while not stopping:
+        time.sleep(TICK)
+        now = int(time.time())
+        reap(jobs)
+        reap(finishing)
+        finishing = [j for j in finishing if j.proc is not None]
+
+        # crontab が変わっていたら読み直す (実行中のジョブはそのまま)
+        try:
+            m = os.stat(path).st_mtime_ns
+        except OSError:
+            m = mtime
+        if m != mtime:
+            mtime = m
+            new_jobs, errors = parse_crontab(path)
+            if errors:
+                for e in errors:
+                    log(f"エラー {e}")
+                log("crontab に誤りがあるため、読み直しをやめて前の設定のまま動きます")
+            else:
+                finishing += [j for j in jobs if j.proc is not None]
+                for j in new_jobs:
+                    j.last_slot = now
+                    # 同じジョブが前の設定で実行中なら、重ねて実行しないよう引き継ぐ
+                    for old in finishing:
+                        if old.schedule == j.schedule and old.command == j.command:
+                            j.proc, j.started = old.proc, old.started
+                finishing = [o for o in finishing if all(o.proc is not j.proc for j in new_jobs)]
+                jobs = new_jobs
+                log(f"読み直しました: {path} (ジョブ {len(jobs)} 件)")
+
+        if now < prev:
+            log(f"時刻が {prev - now} 秒戻りました。同じ予定時刻のジョブは 2 回実行しません")
+        elif now - prev > 30:
+            log(f"時刻が {now - prev} 秒進みました (ホストのスリープなど)。予定時刻を過ぎたジョブを確認します")
+            for job in jobs:
+                missed = job.missed_slot(max(last, job.last_slot), now)
+                if missed is not None:
+                    planned = datetime.datetime.fromtimestamp(missed).strftime("%Y-%m-%d %H:%M:%S")
+                    log(f"実行しませんでした #{job.index} (予定 {planned}。{CATCHUP // 60}分より前のため): {short(job.command)}")
+        prev = now
+
+        for job in jobs:
+            slot = job.latest_slot(max(last, job.last_slot), now)
+            if slot is not None and slot > job.last_slot:
+                job.last_slot = slot
+                start(job, slot, now)
+        last = max(last, now)
+
+    log("停止します")
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] in ("-test", "--test"):
+        jobs, errors = parse_crontab(args[1])
+        for e in errors:
+            print(e, file=sys.stderr)
+        if errors:
+            sys.exit(1)
+        print(f"crontab is valid ({len(jobs)} jobs)")
+        return
+    if len(args) != 1 or args[0].startswith("-"):
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        sys.exit(2)
+    run(args[0])
+
+
+if __name__ == "__main__":
+    main()

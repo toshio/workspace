@@ -1,0 +1,188 @@
+#!/bin/sh
+# web コンテナのメインプロセス。
+#
+# /srv/state/routes.json (app の workspace-sync が書く) と /srv/state/users (app の web-passwd が書く) を
+# 数秒ごとに確認し、変わっていれば Caddyfile と一覧ページ (コンテナのサービスとホストのアプリへのリンク) を作り直す。Caddy は --watch で自動的に読み直す。
+#
+# routes.json の中身はそのまま信用せず、routes.jq で検査してから使う。
+# 転送先は常に $UPSTREAM_HOST:<port> (app コンテナ) に固定し、外部への転送は設定できないようにしている。
+set -u
+
+STATE_DIR="${STATE_DIR:-/srv/state}"
+CADDYFILE="${CADDYFILE:-/etc/caddy/Caddyfile}"
+INDEX_DIR="${INDEX_DIR:-/srv/index}"
+FILTER="${FILTER:-/usr/local/share/web/routes.jq}"
+LINKS_FILTER="${LINKS_FILTER:-/usr/local/share/web/links.jq}"
+UPSTREAM_HOST="${UPSTREAM_HOST:-app}"
+LISTEN="${LISTEN:-:8000}"
+INTERVAL="${INTERVAL:-3}"
+
+# web-passwd が書く形式: <ユーザー名> <bcrypt ハッシュ>
+USER_RE='^[A-Za-z0-9._-]{1,64} \$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$'
+
+log() { echo "[web-init] $*" >&2; }
+
+routes_json() {
+    if [ -f "$STATE_DIR/routes.json" ] && jq -c -f "$FILTER" "$STATE_DIR/routes.json" 2>/dev/null; then
+        return
+    fi
+    echo '[]'
+}
+
+write_caddyfile() {
+    routes="$1"
+    users="$(grep -E "$USER_RE" "$STATE_DIR/users" 2>/dev/null || true)"
+    tmp="$CADDYFILE.tmp"
+    {
+        printf '{\n\tauto_https off\n\tadmin off\n}\n\n%s {\n' "$LISTEN"
+        printf '\tlog {\n\t\toutput stdout\n\t}\n'
+        if [ -z "$users" ]; then
+            # 認証が未設定のときは、どのサービスにも転送しない
+            printf '\theader Content-Type "text/plain; charset=utf-8"\n'
+            printf '\trespond "Basic 認証のユーザーが未設定です。app コンテナで web-passwd <ユーザー名> を実行してください。" 503\n'
+        else
+            printf '\tbasic_auth {\n'
+            printf '%s\n' "$users" | while IFS= read -r u; do printf '\t\t%s\n' "$u"; done
+            printf '\t}\n'
+            printf '\thandle / {\n\t\troot * %s\n\t\tfile_server\n\t}\n' "$INDEX_DIR"
+            printf '%s' "$routes" | jq -r --arg host "$UPSTREAM_HOST" '
+                .[] | select(.error == null) |
+                "\thandle \(.path) {\n\t\tredir * \(.path)/ 308\n\t}\n" +
+                "\thandle \(.path)/* {\n" +
+                (if .strip_prefix then "\t\turi strip_prefix \(.path)\n" else "" end) +
+                "\t\treverse_proxy \($host):\(.port) {\n" +
+                "\t\t\theader_up X-Forwarded-Prefix \(.path)\n" +
+                "\t\t}\n\t}"'
+            printf '\thandle {\n\t\trespond "Not Found" 404\n\t}\n'
+        fi
+        printf '}\n'
+    } > "$tmp"
+    if ! cmp -s "$tmp" "$CADDYFILE" 2>/dev/null; then
+        mv "$tmp" "$CADDYFILE"
+        if [ -z "$users" ]; then
+            log "Basic 認証のユーザーが未設定のため、すべてのアクセスに 503 を返します"
+        fi
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# 一覧ページの見た目と、ホストのアプリの起動状態を確かめるスクリプト
+INDEX_CSS='
+:root{--bg:#fff;--text:#222;--muted:#666;--line:#ddd;--head:#f5f5f5;--link:#1a56c4;--ok:#1a7f37;--ng:#b00020}
+@media (prefers-color-scheme: dark){:root{--bg:#1e1e1e;--text:#ddd;--muted:#999;--line:#444;--head:#2a2a2a;--link:#8ab4f8;--ok:#56d364;--ng:#ff7b6e}}
+body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:56rem;padding:0 1rem;color:var(--text);background:var(--bg)}
+h2{font-size:1.1rem;margin-top:2rem}
+a{color:var(--link)}
+table{border-collapse:collapse;width:100%}
+th,td{border-bottom:1px solid var(--line);padding:.5rem;text-align:left}
+th{background:var(--head)}
+.err{color:var(--ng)}
+.hint{color:var(--muted);font-size:.85rem}
+code{background:var(--head);padding:0 .25rem}
+.st{white-space:nowrap}
+.st[data-state=up]{color:var(--ok)}
+.st[data-state=down]{color:var(--ng)}
+'
+# ブラウザから各アプリに HEAD を送り、応答があれば「起動中」とする (認証が必要で 401 が返っても起動中)。
+# ページを開いたとき、ページを表示している間は 1 分ごと、タブに戻ったときに確かめる (サーバー側の負荷はない)
+INDEX_JS='
+const cells = [...document.querySelectorAll("[data-check]")];
+async function check() {
+  await Promise.all(cells.map(async (el) => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 3000);
+    try {
+      await fetch(el.dataset.check, { method: "HEAD", mode: "no-cors", cache: "no-store", signal: ctl.signal });
+      el.dataset.state = "up"; el.textContent = "● 起動中";
+    } catch {
+      el.dataset.state = "down"; el.textContent = "○ 停止中";
+    } finally { clearTimeout(timer); }
+  }));
+  const t = document.getElementById("checked");
+  if (t) t.textContent = new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
+}
+if (cells.length) {
+  check();
+  setInterval(() => { if (!document.hidden) check(); }, 60000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) check(); });
+}
+'
+
+links_json() {
+    if [ -f "$STATE_DIR/routes.json" ] && jq -c -f "$LINKS_FILTER" "$STATE_DIR/routes.json" 2>/dev/null; then
+        return
+    fi
+    echo '[]'
+}
+
+write_index() {
+    routes="$1"
+    links="$2"
+    mkdir -p "$INDEX_DIR"
+    jq -nr --argjson routes "$routes" --argjson links "$links" --arg css "$INDEX_CSS" --arg js "$INDEX_JS" '
+        def row: "<tr><td><a href=\"\(.path | @html)/\">\(.path | @html)/</a></td><td>\(.project | @html)</td><td>app:\(.port)</td><td>\(if .strip_prefix then "取り除く" else "そのまま" end)</td></tr>";
+        def link_row: "<tr><td><a href=\"\(.url | @html)\" target=\"_blank\" rel=\"noopener\">\(.title | @html)</a></td><td>\(.project | @html)</td><td><code>\(.url | @html)</code></td><td class=\"st\" data-check=\"\(.url | @html)\">確認中…</td></tr>";
+        def err: "<li><b>\(.project | @html)</b>: \(.error | @html)</li>";
+        ($routes | map(select(.error == null))) as $ok |
+        ($links | map(select(.error == null))) as $lok |
+        (($routes + $links) | map(select(.error != null))) as $ng |
+        "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">" +
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+        "<title>Workspace Web</title><style>" + $css + "</style></head><body><h1>Workspace Web</h1>" +
+        "<h2>コンテナのサービス</h2>" +
+        (if ($ok | length) == 0 then
+           "<p class=\"hint\">公開中のサービスはありません。各プロジェクトの <code>.container/web.json</code> の routes に書き、<code>workspace-sync</code> を実行してください。</p>"
+         else
+           "<table><thead><tr><th>パス</th><th>プロジェクト</th><th>転送先</th><th>パスの先頭</th></tr></thead><tbody>" +
+           ($ok | map(row) | join("")) + "</tbody></table>"
+         end) +
+        (if ($lok | length) == 0 then ""
+         else
+           "<h2>ホストのアプリ</h2>" +
+           "<p class=\"hint\">ホスト (WSL) で動くアプリへのリンクです。このページを経由せず、ブラウザから直接開きます。状態はブラウザから確かめています (確認: <span id=\"checked\">-</span>)。</p>" +
+           "<table><thead><tr><th>アプリ</th><th>プロジェクト</th><th>URL</th><th>状態</th></tr></thead><tbody>" +
+           ($lok | map(link_row) | join("")) + "</tbody></table>"
+         end) +
+        (if ($ng | length) == 0 then ""
+         else "<h2 class=\"err\">一覧に載せていない設定</h2><ul class=\"err\">" + ($ng | map(err) | join("")) + "</ul>" end) +
+        "<script>" + $js + "</script></body></html>"' > "$INDEX_DIR/index.html.tmp"
+    mv "$INDEX_DIR/index.html.tmp" "$INDEX_DIR/index.html"
+}
+
+report() {
+    printf '%s' "$1" | jq -r '.[] |
+        if .error == null then "公開   : \(.path)/ -> app:\(.port) (\(.project))"
+        else "スキップ: \(.project) \(.path // "" | tostring | gsub("[\\n\\t]"; " ")): \(.error)" end' | while IFS= read -r line; do log "$line"; done
+}
+
+sync() {
+    routes="$(routes_json)"
+    write_index "$routes" "$(links_json)"
+    if write_caddyfile "$routes"; then
+        report "$routes"
+    fi
+}
+
+state_sum() {
+    cat "$STATE_DIR/routes.json" "$STATE_DIR/users" 2>/dev/null | md5sum
+}
+
+sync
+last="$(state_sum)"
+
+caddy run --config "$CADDYFILE" --adapter caddyfile --watch &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit 0' TERM INT
+
+while kill -0 "$pid" 2>/dev/null; do
+    sleep "$INTERVAL"
+    now="$(state_sum)"
+    if [ "$now" != "$last" ]; then
+        last="$now"
+        log "設定の変更を検知しました"
+        sync
+    fi
+done
+wait "$pid"
